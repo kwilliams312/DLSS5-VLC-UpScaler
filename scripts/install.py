@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""
+r"""
 install.py
 ----------
 Verify the repo tree, auto-download anything missing, auto-create config
@@ -111,6 +111,9 @@ SHADER_HEADERS = [
 ]
 SHADER_INCLUDES = [
     "lumenite_Helpers.fxh",
+    "lumenite_Compute.fxh",
+    "lumenite_Projections.fxh",
+    "lumenite_ColorManagement.fxh",
 ]
 TEXTURES = [
     "lumenite_bluenoise256.png",
@@ -138,17 +141,15 @@ OK, WARN, FAIL, INFO = "OK", "WARN", "FAIL", "INFO"
 # Download sources
 # ---------------------------------------------------------------------------
 
-# ReShade setup — mirrors + primary
+# Official setup with full add-on support
 RESHADE_SETUP_URLS = [
+    "https://reshade.me/downloads/ReShade_Setup_6.9.1_Addon.exe",
     "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe",
-    "https://github.com/crosire/reshade/releases/download/v6.8.0/ReShade_Setup_6.8.0_Addon.exe",
 ]
 
-# DLSS5-Feeder — the tags move; try "latest/download" first
+# Matches the bundled shader and add-on, distributed together in one ZIP.
 FEEDER_ASSETS = [
-    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/latest/download/{name}",
-    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/download/v0.15.1/{name}",
-    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/download/v0.14.1/{name}",
+    "https://github.com/jlrouzies-fr/DLSS5-Feeder/releases/download/v0.15.1/DLSS5-Feeder-0.15.1.zip",
 ]
 
 # RenoDX DLSS5 addon — community rehosts
@@ -191,8 +192,8 @@ SOURCES: dict[str, dict] = {
         "urls": RESHADE_SETUP_URLS,
     },
     "dlss5-feed.addon64": {
-        "kind": "direct",
-        "urls": [u.format(name="dlss5-feed.addon64") for u in FEEDER_ASSETS],
+        "kind": "zip",
+        "urls": FEEDER_ASSETS,
     },
     "renodx-dlss5.addon64": {
         "kind": "direct",
@@ -211,8 +212,8 @@ SOURCES: dict[str, dict] = {
 
     # Shaders
     "DLSS5_Feed.fx": {
-        "kind": "direct",
-        "urls": [u.format(name="DLSS5_Feed.fx") for u in FEEDER_ASSETS],
+        "kind": "zip",
+        "urls": FEEDER_ASSETS,
     },
     "lumenite_Kernel.fx": {
         "kind": "zip",
@@ -224,11 +225,8 @@ SOURCES: dict[str, dict] = {
         "member": "lumenite_TRAA.fx",
         "urls": LUMENITE_ZIP_URLS,
     },
-    "lumenite_Helpers.fxh": {
-        "kind": "zip",
-        "member": "lumenite_Helpers.fxh",
-        "urls": LUMENITE_ZIP_URLS,
-    },
+    **{name: {"kind": "zip", "urls": LUMENITE_ZIP_URLS}
+       for name in SHADER_INCLUDES},
     "lumenite_bluenoise256.png": {
         "kind": "zip",
         "member": "lumenite_bluenoise256.png",
@@ -473,24 +471,14 @@ def _extract_zip_member(data: bytes, member_name: str) -> bytes:
 
 
 def _extract_reshade_dll(data: bytes, member_name: str) -> bytes:
-    sig = b"PK\x03\x04"
-    idx = len(data)
-    attempts = 0
-    while attempts < 50:
-        attempts += 1
-        idx = data.rfind(sig, 0, idx)
-        if idx < 0:
-            break
-        try:
-            with zipfile.ZipFile(io.BytesIO(data[idx:])) as z:
-                if len(z.namelist()) < 2:
-                    continue
-                for name in z.namelist():
-                    if Path(name.replace("\\", "/")).name.lower() == member_name.lower():
-                        return z.read(name)
-        except (zipfile.BadZipFile, OSError):
-            continue
-    raise RuntimeError(f"{member_name} not in ReShade setup")
+    # ZipFile accounts for the EXE prefix via the central directory.
+    # Slicing at a later local header makes earlier entries seek below zero.
+    dll = _extract_zip_member(data, member_name)
+    offset = int.from_bytes(dll[60:64], "little")
+    if (not dll.startswith(b"MZ") or offset < 64 or
+            dll[offset:offset + 6] != b"PE\x00\x00\x64\x86"):
+        raise ValueError(f"{member_name} is not a 64-bit Windows PE image")
+    return dll
 
 
 def _try_urls(urls: list[str], label: str) -> bytes:
@@ -722,34 +710,11 @@ def kill_vlc() -> int:
 
 def check_repo_files() -> tuple[list[Path], list[str]]:
     found, missing = [], []
-    for n in BINARIES:
-        p = FILES_DIR / n
-        if p.is_file():
-            found.append(p)
-        else:
-            missing.append(f"dlss-files/{n}")
-    for n in OPTIONAL_BINARIES:
-        p = FILES_DIR / n
-        if p.is_file():
-            found.append(p)
-    for n in SHADERS:
-        p = SHADERS_DIR / n
-        if p.is_file():
-            found.append(p)
-        else:
-            missing.append(f"reshade-shaders/Shaders/{n}")
-    for n in SHADER_HEADERS:
-        p = SHADERS_DIR / n
-        if p.is_file():
-            found.append(p)
-    for n in SHADER_INCLUDES:
-        p = INCLUDE_DIR / n
-        if p.is_file():
-            found.append(p)
-    for n in TEXTURES:
-        p = TEXTURES_DIR / n
-        if p.is_file():
-            found.append(p)
+    for name, path in _all_targets():
+        if path.is_file():
+            found.append(path)
+        elif name not in OPTIONAL_BINARIES:
+            missing.append(path.relative_to(REPO_DIR).as_posix())
     return found, missing
 
 
@@ -868,9 +833,11 @@ def verify(vlc_dir: Path) -> tuple[int, int]:
     for n in SHADERS:
         checks.append((shader_dir / n, f"reshade-shaders/Shaders/{n}"))
     for n in SHADER_HEADERS:
-        p = shader_dir / n
-        if p.is_file() and p.stat().st_size > 20:
-            present += 1
+        checks.append((shader_dir / n, n))
+    for n in SHADER_INCLUDES:
+        checks.append((shader_dir / "include" / n, n))
+    for n in TEXTURES:
+        checks.append((shader_dir.parent / "Textures" / n, n))
     for p, label in checks:
         if p.is_file() and p.stat().st_size > 20:
             present += 1
@@ -1037,10 +1004,10 @@ def main() -> int:
         missing = [m for m in missing
                    if not any(b in m for b in BIG_FILES)]
 
-    if missing or args.force_fetch:
+    if missing or args.force_fetch or args.fetch:
         if missing:
             log(INFO, f"{len(missing)} file(s) missing — fetching")
-        else:
+        elif args.force_fetch:
             log(INFO, "Force-fetch: re-downloading every file")
         ok, fail = fetch_all(force=args.force_fetch, skip_big=args.skip_big)
         print()
@@ -1048,6 +1015,8 @@ def main() -> int:
             log(OK, f"fetch: {ok} OK, 0 failed")
         else:
             log(WARN, f"fetch: {ok} OK, {fail} failed")
+            if args.fetch or args.force_fetch:
+                return 3
         files, missing = check_repo_files()
         if args.skip_big:
             missing = [m for m in missing
